@@ -10,6 +10,11 @@ let package = Package(
         .executableTarget(
             name: "PomodoroTimer",
             path: "Sources/PomodoroTimer"
+        ),
+        .testTarget(
+            name: "PomodoroTimerTests",
+            dependencies: ["PomodoroTimer"],
+            path: "Tests/PomodoroTimerTests"
         )
     ]
 )

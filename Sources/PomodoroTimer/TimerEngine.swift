@@ -32,7 +32,7 @@ final class TimerEngine: ObservableObject {
     /// 설정 변경 시, 정지 상태라면 남은 시간을 새 길이로 갱신한다.
     @Published var settings: PomodoroSettings {
         didSet {
-            settings.save()
+            settings.save(to: defaults)
             if runState == .idle {
                 resetRemaining()
             }
@@ -49,13 +49,25 @@ final class TimerEngine: ObservableObject {
         sessionEndObservers.append(observer)
     }
 
+    /// 새 세션이 시작될 때 호출되는 옵저버들. 인자는 시작된 세션 종류.
+    ///
+    /// "새 세션"은 정지(idle) 상태에서 `start()`한 경우와, 집중이 끝나 휴식이 자동
+    /// 시작된 경우다. 일시정지에서 재개(잠자기 복귀 포함)는 같은 세션의 연속이라
+    /// 해당하지 않는다. 자동 휴식 시작 때는 세션 종료 옵저버보다 *먼저* 불린다.
+    private var sessionStartObservers: [@MainActor (_ started: SessionType) -> Void] = []
+
+    /// 세션 시작 옵저버 등록.
+    func addSessionStartObserver(_ observer: @escaping @MainActor (_ started: SessionType) -> Void) {
+        sessionStartObservers.append(observer)
+    }
+
     /// 세션 종류·실행 상태·설정이 바뀔 때 호출되는 훅. (체크인 스케줄 갱신용)
     var onStateChange: (@MainActor () -> Void)?
 
     // MARK: 내부
 
     private var timer: Timer?
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     private enum Keys {
         static let cycleCount = "pomodoro.cycleCount"
@@ -65,7 +77,10 @@ final class TimerEngine: ObservableObject {
 
     // MARK: 초기화
 
-    init(settings: PomodoroSettings = .load()) {
+    /// - Parameter defaults: 영속 저장소. 테스트는 격리된 suite를 넘겨 실제 설정을 건드리지 않는다.
+    init(settings: PomodoroSettings? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let settings = settings ?? .load(from: defaults)
         self.settings = settings
         self.remainingSeconds = settings.duration(for: .focus)
 
@@ -112,8 +127,10 @@ final class TimerEngine: ObservableObject {
 
     func start() {
         guard runState != .running else { return }
+        let beginsNewSession = runState == .idle
         runState = .running
         scheduleTimer()
+        if beginsNewSession { notifySessionStart() }
     }
 
     func pause() {
@@ -195,7 +212,15 @@ final class TimerEngine: ObservableObject {
         defaults.set(todayFocusCount, forKey: Keys.todayCount)
     }
 
-    private func tick() {
+    private func notifySessionStart() {
+        let started = sessionType
+        for observer in sessionStartObservers {
+            observer(started)
+        }
+    }
+
+    /// 1초 경과 처리. (테스트에서 실제 시간을 기다리지 않고 완료를 재현하려고 internal)
+    func tick() {
         guard runState == .running else { return }
         if remainingSeconds > 0 {
             remainingSeconds -= 1
@@ -237,6 +262,8 @@ final class TimerEngine: ObservableObject {
             // 휴식은 자동 시작 → 전체화면 오버레이가 곧바로 카운트다운.
             runState = .running
             scheduleTimer()
+            // 새 세션 시작을 먼저 알린 뒤 종료 옵저버(알림 게시 등)를 부른다.
+            notifySessionStart()
         } else {
             // 다음 집중은 사용자가 "재개"를 누를 때까지 대기(Flow 방식).
             runState = .idle

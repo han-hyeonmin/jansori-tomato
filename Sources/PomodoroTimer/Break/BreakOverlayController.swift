@@ -20,6 +20,11 @@ final class BreakOverlayController: ObservableObject {
     private var windows: [NSWindow] = []
     private var presented = false
 
+    /// 오버레이를 띄우기 직전에 호출된다. AppDelegate가 메뉴바 팝오버를 닫는 데 쓴다 —
+    /// 오버레이는 차폐(shielding) 레벨로 앱을 활성화하며 key가 되므로, 열린 팝오버가
+    /// 그 밑에 "열린 채" 남지 않게 key 창 전환이나 앱 활성화 여부에 기대지 않고 닫는다.
+    var onWillPresent: (@MainActor () -> Void)?
+
     init(engine: TimerEngine) {
         self.engine = engine
         engine.addSessionEndObserver { [weak self] finished, completedNormally in
@@ -82,6 +87,7 @@ final class BreakOverlayController: ObservableObject {
     // MARK: 표시 / 숨김
 
     private func present(mode: Mode) {
+        onWillPresent?()
         self.mode = mode
         if !presented {
             buildWindows()

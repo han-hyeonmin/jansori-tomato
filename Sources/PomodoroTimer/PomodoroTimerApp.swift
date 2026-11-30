@@ -55,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItemClickMonitor: Any?
     /// 팝오버 크기 변화 관찰자(열려 있는 동안만 유지).
     private var popoverResizeObserver: Any?
+    /// 팝오버가 열려 있는 동안 "바깥 클릭·앱 전환·다른 창 활성화"를 감시해 닫는다.
+    private lazy var outsideClickWatcher = PopoverOutsideClickWatcher { [weak self] in
+        self?.closePopoverIfShown()
+    }
     /// 팝오버가 마지막으로 닫힌 시각(아이콘 클릭이 곧바로 다시 열지 않게 막는 데 쓴다).
     private var popoverClosedAt: Date?
     /// 팝오버가 열려 있는지. 열려 있는 동안 상태바 아이콘을 눌린 상태로 표시한다.
@@ -73,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.engine = engine
         checkIn = CheckInController(engine: engine)
         breakOverlay = BreakOverlayController(engine: engine)
+        breakOverlay.onWillPresent = { [weak self] in self?.closePopoverIfShown() }
         notifications = NotificationManager(engine: engine)
         sound = SoundManager(engine: engine)
         sleepMonitor = SleepMonitor(engine: engine)
@@ -212,16 +217,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         isPanelOpen = true
         updateStatusButton()
 
+        // 액세서리 앱은 상태바 클릭만으로 활성화되지 않는다. 비활성 상태에서 띄운
+        // transient 팝오버는 다른 앱을 클릭해도 "앱 비활성화" 신호를 받지 못해 닫히지
+        // 않으므로 먼저 활성화한다. (활성화가 거부될 수도 있어 아래 감시자가 보강한다.)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         raisePopoverToMenuBar()
         observePopoverResize()
+        outsideClickWatcher.start(popoverWindow: popover.contentViewController?.view.window)
+    }
+
+    private func closePopoverIfShown() {
+        guard popover.isShown else { return }
+        popover.performClose(nil)
     }
 
     /// 팝오버가 닫히면(바깥 클릭 포함) 정리하고, 펼쳐져 있던 패널을 접게 알린다 —
     /// 다시 열면 접힌 상태로 시작한다.
     func popoverDidClose(_ notification: Notification) {
         popoverClosedAt = Date()
+        outsideClickWatcher.stop()
         isPanelOpen = false
         updateStatusButton()
         stopObservingPopoverResize()
@@ -301,5 +321,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         where window.isRestorable && window.styleMask.contains(.titled) {
             window.close()
         }
+    }
+}
+
+// MARK: - 팝오버 바깥 클릭 감시
+
+/// 메뉴바 팝오버가 열려 있는 동안 닫아야 할 신호를 모아 `onDismiss`를 부른다.
+///
+/// `NSPopover.behavior = .transient`만으로는 다음 경우에 닫히지 않을 수 있다.
+/// - 앱이 활성화되지 않은 채 팝오버가 떴을 때 다른 앱을 클릭 → 앱 비활성화 신호가 없다.
+///   → 다른 앱으로 가는 마우스 다운을 전역 감시자로 잡는다(우리 앱 이벤트는 오지 않으므로
+///   상태바 아이콘 토글과 겹치지 않는다).
+/// - 앱 전환(⌘Tab, 시스템 설정 등이 앞으로 나옴) → `didResignActive`로 닫는다.
+/// - 휴식 오버레이처럼 우리 앱의 다른 창이 key가 됨 → 팝오버가 그 밑에 "열린 채" 남고
+///   아이콘도 눌린 상태로 남는다. → 팝오버(와 그 하위) 창이 아닌 창이 key가 되면 닫는다.
+@MainActor
+final class PopoverOutsideClickWatcher {
+    private let notificationCenter: NotificationCenter
+    private let installsGlobalMonitor: Bool
+    private let onDismiss: @MainActor () -> Void
+    private var observers: [NSObjectProtocol] = []
+    private var globalMonitor: Any?
+    private weak var popoverWindow: NSWindow?
+
+    /// - Parameters:
+    ///   - installsGlobalMonitor: 테스트에서는 false(전역 이벤트는 합성할 수 없다).
+    init(notificationCenter: NotificationCenter = .default,
+         installsGlobalMonitor: Bool = true,
+         onDismiss: @escaping @MainActor () -> Void) {
+        self.notificationCenter = notificationCenter
+        self.installsGlobalMonitor = installsGlobalMonitor
+        self.onDismiss = onDismiss
+    }
+
+    var isWatching: Bool { !observers.isEmpty }
+
+    func start(popoverWindow: NSWindow?) {
+        stop()
+        self.popoverWindow = popoverWindow
+        observers.append(notificationCenter.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onDismiss() }
+        })
+        observers.append(notificationCenter.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if Self.shouldDismiss(newKeyWindow: window, popoverWindow: self.popoverWindow) {
+                    self.onDismiss()
+                }
+            }
+        })
+        if installsGlobalMonitor {
+            globalMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onDismiss() }
+            }
+        }
+    }
+
+    func stop() {
+        observers.forEach(notificationCenter.removeObserver)
+        observers.removeAll()
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+        }
+        globalMonitor = nil
+        popoverWindow = nil
+    }
+
+    /// 새로 key가 된 창 때문에 팝오버를 닫아야 하는지.
+    /// 팝오버 창 자신이나 그 하위(자식) 창이 key가 된 경우는 닫지 않는다.
+    static func shouldDismiss(newKeyWindow: NSWindow?, popoverWindow: NSWindow?) -> Bool {
+        guard let newKeyWindow else { return false }
+        guard let popoverWindow else { return true }
+        var current: NSWindow? = newKeyWindow
+        while let window = current {
+            if window === popoverWindow { return false }
+            current = window.parent
+        }
+        return true
     }
 }

@@ -2,7 +2,7 @@
 # Replace the placeholder sha256 with the published release asset digest after CI completes.
 cask "jansori-tomato" do
   version "0.1.13"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "d0556fb3b671730a0988089c7fdd9e077ad7dd380a65d1cc4aedd16073508010"
   url "https://github.com/han-hyeonmin/jansori-tomato/releases/download/v#{version}/JansoriTomato-#{version}.zip"
   name "Jansori Tomato"
   desc "Menu bar Pomodoro timer with watching eyes that nag you to focus"
